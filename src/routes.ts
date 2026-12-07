@@ -122,6 +122,16 @@ router.put('/admin/state/:key',requireAdmin,async(req,res,next)=>{try{const key=
 router.get('/services',async(_req,res,next)=>{try{return res.json({data:await catalogData(true)})}catch(e){next(e)}});
 router.get('/booking/catalog',requireCustomer,async(_req,res,next)=>{try{await migrateLegacyStaff();const [catalog,staffItems]=await Promise.all([catalogData(true),Staff.find({active:true}).sort({createdAt:1}).lean()]);return res.json({data:{...catalog,staff:staffItems.map(staffDto)}})}catch(e){next(e)}});
 router.get('/booking/availability',requireCustomer,async(req,res,next)=>{try{const input=z.object({staffId:z.string(),serviceId:z.string(),date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/)}).parse(req.query),service=mongoose.isValidObjectId(req.query.serviceId)?await Service.findOne({_id:input.serviceId,active:true}).lean():null,staff=mongoose.isValidObjectId(input.staffId)&&service?await Staff.findOne({_id:input.staffId,active:true,offeredServices:service._id}).lean():null;if(!service||!staff)return res.status(404).json({error:{code:'CATALOG_ITEM_NOT_FOUND',message:'This team member does not offer the selected service.'}});const window=await staffWindow(staff,input.date);if(!window)return res.json({data:[]});const duration=Number(service.durationMinutes),start=minutes(window.start??'09:00'),end=minutes(window.end??'18:00'),rangeStart=localDateTime(input.date,window.start??'09:00'),rangeEnd=localDateTime(input.date,window.end??'18:00'),bookings=await Appointment.find({staffId:staff._id,status:{$in:reservingStatuses},startAt:{$lt:rangeEnd},endAt:{$gt:rangeStart}}).lean(),slots:string[]=[];for(let cursor=start;cursor+duration<=end;cursor+=30){const slot=timeLabel(cursor),slotStart=localDateTime(input.date,slot),slotEnd=appointmentEnd(slotStart,duration);if(slotStart>new Date()&&!bookings.some(item=>item.startAt<slotEnd&&item.endAt>slotStart))slots.push(slot)}return res.json({data:slots})}catch(e){next(e)}});
+router.get('/admin/availability',requireAdmin,async(req,res,next)=>{try{
+ const input=z.object({staffId:z.string(),serviceId:z.string(),date:z.string().regex(/^\d{4}-\d{2}-\d{2}$/)}).parse(req.query);
+ if(!mongoose.isValidObjectId(input.serviceId)||!mongoose.isValidObjectId(input.staffId))return res.status(400).json({error:{message:'Select a service and team member.'}});
+ const service=await Service.findOne({_id:input.serviceId,active:true}).lean(),staff=await Staff.findOne({_id:input.staffId,active:true,offeredServices:input.serviceId}).lean();
+ if(!service||!staff)return res.status(404).json({error:{message:'This team member does not offer this service.'}});
+ const window=await staffWindow(staff,input.date);if(!window)return res.json({data:[]});
+ const rangeStart=localDateTime(input.date,window.start),rangeEnd=localDateTime(input.date,window.end),bookings=await Appointment.find({$or:[{staffId:staff._id},{staffName:staff.displayName}],status:{$in:reservingStatuses},startAt:{$lt:rangeEnd},endAt:{$gt:rangeStart}}).lean(),slots=[];
+ for(let cursor=minutes(window.start);cursor+service.durationMinutes+(service.bufferMinutes??0)<=minutes(window.end);cursor+=30){const time=timeLabel(cursor),start=localDateTime(input.date,time),end=appointmentEnd(start,service.durationMinutes,service.bufferMinutes??0),booked=bookings.some(item=>item.startAt<end&&item.endAt>start);slots.push({time,status:booked?'booked':start<=new Date()?'past':'available'})}
+ return res.json({data:slots});
+}catch(e){next(e)}});
 router.get('/admin/customers',requireAdmin,async(_req,res,next)=>{try{const customers=await Customer.find().sort({createdAt:-1}).lean();const data=await Promise.all(customers.map(async customer=>{const bookings=await Appointment.find({customerId:customer._id}).sort({startAt:-1}).lean();const completed=bookings.filter(item=>item.status==='completed');return {...publicCustomer(customer),bookings:bookings.map(appointmentDto),totalBookings:bookings.length,totalSpend:completed.reduce((sum,item)=>sum+(item.serviceSnapshot?.price??0),0),lastBooking:bookings[0]?.startAt??null}}));return res.json({data})}catch(e){next(e)}});
 router.get('/admin/services',requireAdmin,async(_req,res,next)=>{try{await ensureDatabase();await migrateLegacyServices();return res.json({data:(await Service.find().sort({displayOrder:1,createdAt:1}).lean()).map(serviceDto)})}catch(e){next(e)}});
 router.get('/admin/service-catalog',requireAdmin,async(_req,res,next)=>{try{return res.json({data:await catalogData(false)})}catch(e){next(e)}});
@@ -159,17 +169,22 @@ router.post('/appointments',requireCustomer,async(req,res,next)=>{try{
  return res.status(201).json({data:appointmentDto(item.toObject())});
 }catch(e){next(e)}});
 router.post('/admin/appointments',requireAdmin,async(req,res,next)=>{try{
- const input=booking.extend({customerId:z.string()}).parse(req.body);
- if(!mongoose.isValidObjectId(input.customerId))return res.status(400).json({error:{code:'INVALID_CUSTOMER',message:'Select a registered customer.'}});
- const customer=await Customer.findById(input.customerId).lean();
- if(!customer)return res.status(404).json({error:{code:'CUSTOMER_NOT_FOUND',message:'Customer not found.'}});
- const service=mongoose.isValidObjectId(input.serviceId)?await Service.findById(input.serviceId).lean():await Service.findOne({slug:input.serviceId,active:true}).lean(),serviceData=service;
+ const input=booking.extend({customerId:z.string().optional()}).parse(req.body);
+ const existing=await Appointment.findOne({idempotencyKey:input.idempotencyKey}).lean();if(existing)return res.json({data:appointmentDto(existing)});
+ const customer=input.customerId&&mongoose.isValidObjectId(input.customerId)?await Customer.findOne({_id:input.customerId,active:true}).lean():null;
+ if(!customer&&!input.guest)return res.status(400).json({error:{message:'Enter the customer name and phone number.'}});
+ const guest=customer?{name:customer.fullName,phone:customer.phone,email:customer.email}:input.guest!;
+ const service=mongoose.isValidObjectId(input.serviceId)?await Service.findOne({_id:input.serviceId,active:true}).lean():await Service.findOne({slug:input.serviceId,active:true}).lean(),serviceData=service;
  if(!serviceData)return res.status(404).json({error:{code:'SERVICE_NOT_FOUND',message:'Service not found'}});
  const endAt=appointmentEnd(input.startAt,serviceData.durationMinutes,serviceData.bufferMinutes??0);assertBookable(input.startAt,endAt);
- const staff=input.staffId&&mongoose.isValidObjectId(input.staffId)?await Staff.findOne({_id:input.staffId,offeredServices:service?._id}).lean():null;
+ const staff=input.staffId&&mongoose.isValidObjectId(input.staffId)?await Staff.findOne({_id:input.staffId,active:true,offeredServices:service?._id}).lean():null;
  if(input.staffId&&!staff)return res.status(400).json({error:{code:'STAFF_NOT_QUALIFIED',message:'That team member is not assigned to this service.'}});
+ if(!staff)return res.status(400).json({error:{message:'Select an active team member.'}});
+ const date=colomboDate(input.startAt),window=await staffWindow(staff,date);
+ if(!window||input.startAt<localDateTime(date,window.start)||endAt>localDateTime(date,window.end))return res.status(409).json({error:{message:'This time is outside the team member availability.'}});
+ if(await Appointment.exists({$or:[{staffId:staff._id},{staffName:staff.displayName}],status:{$in:reservingStatuses},startAt:{$lt:endAt},endAt:{$gt:input.startAt}}))return res.status(409).json({error:{message:'That time has just been booked. Choose another slot.'}});
  const status=input.status??'confirmed';
- const item=await Appointment.create({idempotencyKey:input.idempotencyKey,customerId:customer._id,guest:{name:customer.fullName,phone:customer.phone,email:customer.email},staffId:staff?._id,staffName:staff?.displayName??input.staffName??'Any available stylist',startAt:input.startAt,endAt,bookingSource:'admin',notes:input.notes,bookingReference:`STW-${Date.now().toString(36).toUpperCase()}`,serviceSnapshot:{serviceId:service?._id,name:serviceData.name,price:serviceData.price,durationMinutes:serviceData.durationMinutes,bufferMinutes:serviceData.bufferMinutes??0},status,statusHistory:[{status}]});
+ const item=await Appointment.create({idempotencyKey:input.idempotencyKey,customerId:customer?._id,guest,staffId:staff?._id,staffName:staff?.displayName??input.staffName??'Any available stylist',startAt:input.startAt,endAt,bookingSource:input.bookingSource??'phone',notes:input.notes,bookingReference:`STW-${Date.now().toString(36).toUpperCase()}`,serviceSnapshot:{serviceId:service?._id,name:serviceData.name,price:serviceData.price,durationMinutes:serviceData.durationMinutes,bufferMinutes:serviceData.bufferMinutes??0},status,statusHistory:[{status}]});
  await safelySyncCalendar(()=>createCalendarEvent(item.toObject()));
  await publishAppointment(appointmentDto(item.toObject())).catch(error=>console.error('Appointment notification failed:',error));
  return res.status(201).json({data:appointmentDto(item.toObject())});
