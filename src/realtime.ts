@@ -39,3 +39,5 @@ export async function publishAppointment(appointment:unknown){
 export function disconnectAdminSockets(){socketServer?.clients.forEach(client=>client.close(1008,'Sign in again'))}
 
 export function publishAppointmentUpdate(type:'appointment.updated'|'appointment.deleted',data:unknown){const message=JSON.stringify({type,data});socketServer?.clients.forEach(client=>{if(client.readyState===WebSocket.OPEN)client.send(message)})}
+
+export function publishLoyaltyChange(enabled:boolean){const message=JSON.stringify({type:'loyalty.changed',data:{enabled}});socketServer?.clients.forEach(client=>{if(client.readyState===WebSocket.OPEN)client.send(message)})}

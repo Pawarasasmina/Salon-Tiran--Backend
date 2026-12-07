@@ -1,3 +1,4 @@
+import {loyaltyRoutes} from './loyalty-routes.js';
 import {Router} from 'express';
 import mongoose from 'mongoose';
 import type {Request,Response,NextFunction} from 'express';
@@ -5,7 +6,7 @@ import {createCipheriv,createDecipheriv,createHash,createHmac,randomBytes,scrypt
 import {promisify} from 'node:util';
 import {z} from 'zod';
 import {AdminCredentials,AdminState,Appointment,BusinessSettings,Customer,CustomerSession,GoogleCalendarConnection,NotificationLog,OAuthHandoff,PasswordResetToken,PushSubscription,Service,ServiceAudience,ServiceCategory,Staff} from './models/index.js';
-import {createReservedAppointment,changeAppointmentStatus} from './services/appointment-store.js';
+import {createReservedAppointment,changeAppointmentStatus,deleteAppointmentWithLoyalty} from './services/appointment-store.js';
 import {guestContact,sameBookingIdentity} from './domain/guest-booking.js';
 import {appointmentEnd,assertBookable,reservingStatuses} from './domain/booking.js';
 import {credentialsUpdate,hashAdminPassword,sameText,verifyAdminPassword} from './domain/admin-auth.js';
@@ -91,6 +92,7 @@ async function updateCalendarEvent(appointment:any){if(!appointment.calendarEven
 async function deleteCalendarEvent(eventId:string|null|undefined){if(!eventId)return;const auth=await calendarAccessToken();if(!auth)return;const response=await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(auth.calendarId)}/events/${encodeURIComponent(eventId)}`,{method:'DELETE',headers:{Authorization:`Bearer ${auth.accessToken}`}});if(!response.ok&&response.status!==404&&response.status!==410)throw new Error(`GOOGLE_CALENDAR_EVENT_DELETE_FAILED_${response.status}`)}
 const safelySyncCalendar=(operation:()=>Promise<void>)=>operation().catch(error=>console.error('Google Calendar sync failed:',error));
 
+router.use(loyaltyRoutes(requireAdmin,requireCustomer));
 router.get('/health',(_req,res)=>res.json({ok:true,service:'salon-api',database:AdminState.db.readyState===1?'connected':'disconnected'}));
 const defaultSettings={salonName:'Salon Tiran Weerasinghe',tagline:'Your Style. Our Artistry.',phone:'+94711078696',whatsapp:'+94711078696',email:'',address:'',openingHours:{open:'09:00',close:'19:00'},bookingSettings:{approval:'manual'}};
 const settingsInput=z.object({salonName:z.string().trim().min(2).max(120),tagline:z.string().trim().max(200),phone:z.string().trim().min(7).max(30),whatsapp:z.string().trim().min(7).max(30),email:z.string().trim().email().or(z.literal('')),address:z.string().trim().max(500),openingHours:z.object({open:z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),close:z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/)}).refine(hours=>hours.close>hours.open,{message:'Closing time must be after opening time.'}),bookingSettings:z.object({approval:z.enum(['manual','automatic'])})});
@@ -218,6 +220,6 @@ router.post('/admin/appointments',requireAdmin,async(req,res,next)=>{try{
  return res.status(201).json({data:appointmentDto(item.toObject())});
 }catch(e){next(e)}});
 router.patch('/appointments/:id',requireAdmin,async(req,res,next)=>{try{if(!mongoose.isValidObjectId(req.params.id))return res.status(400).json({error:{code:'INVALID_ID',message:'Invalid appointment id'}});const input=z.object({status:z.enum(['pending','confirmed','checked_in','in_progress','completed','cancelled','rejected','no_show','expired'])}).parse(req.body);const item=await changeAppointmentStatus(String(req.params.id),input.status);if(!item)return res.status(404).json({error:{code:'NOT_FOUND',message:'Appointment not found'}});await safelySyncCalendar(()=>['cancelled','rejected','expired'].includes(input.status)?deleteCalendarEvent(item.calendarEventId):updateCalendarEvent(item));await sendAppointmentEmail(item,'status');publishAppointmentUpdate('appointment.updated',appointmentDto(item));return res.json({data:appointmentDto(item)})}catch(e){next(e)}});
-router.delete('/appointments/:id',requireAdmin,async(req,res,next)=>{try{if(!mongoose.isValidObjectId(req.params.id))return res.status(400).json({error:{code:'INVALID_ID',message:'Invalid appointment id'}});const item=await Appointment.findByIdAndDelete(req.params.id);if(!item)return res.status(404).json({error:{code:'NOT_FOUND',message:'Appointment not found'}});await safelySyncCalendar(()=>deleteCalendarEvent(item.calendarEventId));publishAppointmentUpdate('appointment.deleted',{id:String(item._id)});return res.status(204).send()}catch(e){next(e)}});
+router.delete('/appointments/:id',requireAdmin,async(req,res,next)=>{try{if(!mongoose.isValidObjectId(req.params.id))return res.status(400).json({error:{code:'INVALID_ID',message:'Invalid appointment id'}});const item=await deleteAppointmentWithLoyalty(String(req.params.id));if(!item)return res.status(404).json({error:{code:'NOT_FOUND',message:'Appointment not found'}});await safelySyncCalendar(()=>deleteCalendarEvent(item.calendarEventId));publishAppointmentUpdate('appointment.deleted',{id:String(item._id)});return res.status(204).send()}catch(e){next(e)}});
 
 export default router;
