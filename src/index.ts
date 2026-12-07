@@ -1,4 +1,4 @@
-import {config} from 'dotenv';
+import './env.js';
 import mongoose from 'mongoose';
 import {createServer} from 'node:http';
 import {app} from './app.js';
@@ -6,8 +6,6 @@ import {isAdminHeaders} from './routes.js';
 import {attachRealtime} from './realtime.js';
 import {Customer} from './models/index.js';
 
-config({path:new URL('../.env',import.meta.url)});
-config({path:new URL('../../.env',import.meta.url)});
 
 const port=Number(process.env.PORT??4000),uri=process.env.MONGODB_URI;
 mongoose.set('bufferCommands',false);

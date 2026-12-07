@@ -1,0 +1,31 @@
+﻿import {afterAll,beforeAll,describe,expect,it,vi} from 'vitest';
+import express from 'express';
+import mongoose from 'mongoose';
+import type {Server} from 'node:http';
+import {ZodError} from 'zod';
+import {AdminCredentials,AdminState,Service,ServiceAudience,ServiceCategory} from '../models/index.js';
+import router from '../routes.js';
+describe('catalogue and portfolio delivery',()=>{
+ let server:Server,origin:string,cookie:string,state:any={data:[]};
+ const aid='507f191e810c19729de860ea',cid='507f191e810c19729de860eb';
+ const audience=[{_id:aid,name:'Owner collection',active:true}],categories=[{_id:cid,audienceId:aid,name:'Owner category',active:true}],services=[{_id:'507f191e810c19729de860ec',categoryId:cid,name:'Owner service',active:true,price:4000,durationMinutes:60,staffIds:[]}];
+ beforeAll(async()=>{
+  vi.stubEnv('SESSION_SECRET','catalogue-test-only');vi.stubEnv('ADMIN_USERNAME','test-owner');vi.stubEnv('ADMIN_PASSWORD','test-password');vi.spyOn(mongoose.connection,'readyState','get').mockReturnValue(1);
+  vi.spyOn(AdminCredentials,'findOne').mockReturnValue({lean:async()=>null} as any);
+  vi.spyOn(AdminState,'exists').mockResolvedValue({_id:'initialized'} as any);
+  vi.spyOn(AdminState,'findOne').mockReturnValue({lean:async()=>state} as any);
+  vi.spyOn(AdminState,'findOneAndUpdate').mockImplementation((async(_filter:any,update:any)=>{state={data:update.$set.data};return state}) as any);
+  vi.spyOn(ServiceAudience,'find').mockImplementation(((filter:any)=>({sort:()=>({lean:async()=>audience.filter(x=>!filter.active||x.active)})})) as any);
+  vi.spyOn(ServiceCategory,'find').mockImplementation(((filter:any)=>({sort:()=>({lean:async()=>categories.filter(x=>!filter.active||x.active)})})) as any);
+  vi.spyOn(Service,'find').mockImplementation(((filter:any)=>({sort:()=>({lean:async()=>services.filter(x=>!filter.active||x.active)})})) as any);
+  vi.spyOn(ServiceAudience,'findOneAndUpdate');vi.spyOn(ServiceCategory,'findOneAndUpdate');vi.spyOn(Service,'findOneAndUpdate');
+  const app=express();app.use(express.json());app.use('/api',router);app.use((error:any,_req:any,res:any,_next:any)=>res.status(error instanceof ZodError?400:500).json({error:{message:'Validation failed'}}));server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));origin=`http://127.0.0.1:${(server.address() as {port:number}).port}`;
+  const login=await fetch(origin+'/api/admin/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:'test-owner',password:'test-password'})});cookie=login.headers.get('set-cookie')!.split(';')[0]!;
+ });
+ afterAll(async()=>{await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));vi.restoreAllMocks();vi.unstubAllEnvs()});
+ it('reads owner catalogue without recreating or overwriting starter content',async()=>{const response=await fetch(origin+'/api/services'),body=await response.json();expect(response.status).toBe(200);expect(body.data.services[0].name).toBe('Owner service');expect(ServiceAudience.findOneAndUpdate).not.toHaveBeenCalled();expect(ServiceCategory.findOneAndUpdate).not.toHaveBeenCalled();expect(Service.findOneAndUpdate).not.toHaveBeenCalled()});
+ it('hides active services when their category is hidden',async()=>{categories[0]!.active=false;const response=await fetch(origin+'/api/services');expect((await response.json()).data.services).toEqual([]);categories[0]!.active=true});
+ it('requires admin authentication to update portfolio',async()=>{expect((await fetch(origin+'/api/admin/portfolio',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({data:[]})})).status).toBe(401)});
+ it('rejects publishing without a photograph',async()=>{expect((await fetch(origin+'/api/admin/portfolio',{method:'PUT',headers:{'Content-Type':'application/json',Cookie:cookie},body:JSON.stringify({data:[{id:'work',title:'New work',category:'Hair',description:'',imageUrl:'',published:true}]})})).status).toBe(400)});
+ it('persists gallery changes and exposes only published photographs',async()=>{const items=[{id:'one',title:'Published work',category:'Hair',description:'Approved work',imageUrl:'https://example.com/work.jpg',published:true},{id:'two',title:'Draft work',category:'Hair',description:'Draft',imageUrl:'https://example.com/draft.jpg',published:false}];const response=await fetch(origin+'/api/admin/portfolio',{method:'PUT',headers:{'Content-Type':'application/json',Cookie:cookie},body:JSON.stringify({data:items})});expect(response.status).toBe(200);const published=await fetch(origin+'/api/portfolio');const body=await published.json();expect(body.data).toHaveLength(1);expect(body.data[0].title).toBe('Published work')});
+});
