@@ -12,11 +12,13 @@ export async function getVapidKeys(){
  return saved!.data as {publicKey:string;privateKey:string};
 }
 
-export function attachRealtime(server:HttpServer,authenticate:(request:{url?:string;cookie?:string})=>boolean){
+export function attachRealtime(server:HttpServer,authenticate:(request:{url?:string;cookie?:string})=>boolean|Promise<boolean>){
  socketServer=new WebSocketServer({noServer:true});
- server.on('upgrade',(request,socket,head)=>{
-  if(!request.url?.startsWith('/api/admin/realtime')||!authenticate({url:request.url,cookie:request.headers.cookie})){socket.destroy();return}
+ server.on('upgrade',async(request,socket,head)=>{
+  try{
+  if(!request.url?.startsWith('/api/admin/realtime')||!await authenticate({url:request.url,cookie:request.headers.cookie})){socket.destroy();return}
   socketServer!.handleUpgrade(request,socket,head,client=>socketServer!.emit('connection',client,request));
+  }catch{socket.destroy()}
  });
  socketServer.on('connection',client=>client.send(JSON.stringify({type:'connected'})));
 }
@@ -33,3 +35,5 @@ export async function publishAppointment(appointment:unknown){
   catch(error:any){if(error?.statusCode===404||error?.statusCode===410)await PushSubscription.deleteOne({_id:subscription._id});else console.error('Push notification failed:',error)}
  }));
 }
+
+export function disconnectAdminSockets(){socketServer?.clients.forEach(client=>client.close(1008,'Sign in again'))}
